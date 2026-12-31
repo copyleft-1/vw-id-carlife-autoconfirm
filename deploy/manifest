@@ -1,0 +1,6 @@
+ID=carlife-autoconfirm
+NAME=CarLife自动确认
+ENABLED=1
+TYPE=oneshot
+RUN=run.sh
+RESTART=always
