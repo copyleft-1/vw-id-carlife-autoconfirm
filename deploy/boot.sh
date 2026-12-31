@@ -10,7 +10,6 @@ LOADER=$DIR/attach-loader.jar
 REPLY=/tmp/carlife-autoconfirm.reply
 MARK=/tmp/carlife-autoconfirm.done
 
-[ -f "$MARK" ] && exit 0
 [ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -ge 131072 ] && mv -f "$LOG" "$LOG.1" 2>/dev/null
 log() { echo "$(date '+%F %T') $*" >> "$LOG" 2>/dev/null; }
 
@@ -32,6 +31,10 @@ if [ -z "$pid" ]; then
   exit 1
 fi
 log "hmi pid=$pid"
+if [ -f "$MARK" ] && [ "$(cat "$MARK" 2>/dev/null)" = "$pid" ]; then
+  log "already installed pid=$pid"
+  exit 0
+fi
 
 sleep 2
 
@@ -55,7 +58,7 @@ while [ "$tries" -lt 10 ]; do
     log "reply=$res"
     case "$res" in
       AUTOCONFIRM_READY*)
-        : > "$MARK"
+        echo "$pid" > "$MARK"
         log "=== carlife-autoconfirm installed ==="
         exit 0
         ;;
