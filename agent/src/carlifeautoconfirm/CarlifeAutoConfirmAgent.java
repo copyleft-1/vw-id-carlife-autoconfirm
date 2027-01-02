@@ -72,10 +72,39 @@ public final class CarlifeAutoConfirmAgent {
         thread.start();
     }
 
+    private static Runtime createWhenReady(long timeoutMs) throws Exception {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        Exception last = null;
+        boolean waitingLogged = false;
+        while (true) {
+            try {
+                return Runtime.create();
+            } catch (IllegalStateException error) {
+                String message = String.valueOf(error.getMessage());
+                if (!message.contains("HMI bundle context unavailable")
+                        && !message.contains("HMI services unavailable")) {
+                    throw error;
+                }
+                last = error;
+                if (!waitingLogged) {
+                    log("waiting for HMI bundle context");
+                    waitingLogged = true;
+                }
+            }
+            if (System.currentTimeMillis() >= deadline) throw last;
+            try {
+                Thread.sleep(100L);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw last;
+            }
+        }
+    }
+
     private static String execute(String op, String jar) throws Exception {
         if ("install".equals(op) || "reload".equals(op)) {
             stopExisting();
-            Runtime runtime = Runtime.create();
+            Runtime runtime = createWhenReady(35000L);
             System.getProperties().put(PROP_RUNTIME, runtime);
             String state = runtime.start();
             log("installed " + op + " jar=" + jar);
@@ -218,22 +247,53 @@ public final class CarlifeAutoConfirmAgent {
             }
         }
 
+        private volatile boolean screenReady;
+        private volatile boolean screenAttached;
+        private volatile WidgetModel lowPrioRoot;
+        private boolean fallbackStarted;
+
+        private boolean attachScreen() {
+            Object screen = call(desktop, "getScreen");
+            if (!(screen instanceof WidgetModel)) return false;
+            WidgetModel s = (WidgetModel) screen;
+            if (rootView == null || rootView != s) {
+                watch(s);
+                if (s instanceof View) {
+                    if (rootView != null) {
+                        try { rootView.removeScreenAreaStateListener(areaListener); } catch (Throwable ignored) {}
+                        try { rootView.removeViewChangedListener(viewListener); } catch (Throwable ignored) {}
+                    }
+                    rootView = (View) s;
+                    rootView.addScreenAreaStateListener(areaListener);
+                    rootView.addViewChangedListener(viewListener);
+                }
+                if (!screenAttached) {
+                    screenAttached = true;
+                    log("screen attached name=" + str(call(s, "get_name")) + " view=" + (s instanceof View));
+                }
+            }
+            WidgetModel appConnect = findByName(s, "APPCONNECTDESKTOP_MAIN");
+            WidgetModel lowPrio = findByName(s, "ScreenAreaLowPrioPopups");
+            if (lowPrio != null) lowPrioRoot = lowPrio;
+            if (appConnect instanceof View) watchView((View) appConnect);
+            if (lowPrio instanceof View) watchView((View) lowPrio);
+            rescan(s);
+            if (!screenReady && (lowPrio != null || appConnect != null)) {
+                screenReady = true;
+                log("screen ready name=" + str(call(s, "get_name")) + " appConnect=" + (appConnect != null) + " lowPrio=" + (lowPrio != null));
+            }
+            return screenReady;
+        }
+
         String start() throws Exception {
             final CountDownLatch latch = new CountDownLatch(1);
+            final boolean[] immediate = new boolean[1];
             ui.invoke(new Runnable() {
                 @Override
                 public void run() {
                     try {
-                        Object screen = call(desktop, "getScreen");
-                        if (screen instanceof WidgetModel) {
-                            watch((WidgetModel) screen);
-                        }
-                        if (screen instanceof View) {
-                            rootView = (View) screen;
-                            rootView.addScreenAreaStateListener(areaListener);
-                            rootView.addViewChangedListener(viewListener);
-                        }
-                        if (screen instanceof WidgetModel && rescan(screen)) check();
+                        immediate[0] = attachScreen();
+                        if (immediate[0] && popup != null && connect != null) check();
                     } catch (Throwable error) {
                         log("start error " + error);
                     } finally {
@@ -242,7 +302,98 @@ public final class CarlifeAutoConfirmAgent {
                 }
             });
             latch.await(4L, TimeUnit.SECONDS);
-            return "armed popup=" + (popup != null) + " connect=" + (connect != null);
+            startFallback();
+            if (screenReady) {
+                log("armed event-driven popup=" + (popup != null) + " connect=" + (connect != null));
+                return "armed popup=" + (popup != null) + " connect=" + (connect != null);
+            }
+            log("screen not ready yet; waiting for UI init");
+            Thread wait = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    long deadline = System.currentTimeMillis() + 45000L;
+                    while (!stopped && !screenReady && System.currentTimeMillis() < deadline) {
+                        try {
+                            Thread.sleep(500L);
+                        } catch (InterruptedException e) {
+                            return;
+                        }
+                        try {
+                            ui.invoke(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (stopped) return;
+                                    try {
+                                        if (attachScreen() && popup != null && connect != null) check();
+                                    } catch (Throwable error) {
+                                        log("screen wait error " + error);
+                                    }
+                                }
+                            });
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    if (!stopped) {
+                        if (screenReady) {
+                            log("armed event-driven popup=" + (popup != null) + " connect=" + (connect != null));
+                        } else {
+                            log("screen wait timeout; root listeners still active");
+                        }
+                    }
+                }
+            }, "CarlifeAutoConfirmScreenWait");
+            wait.setDaemon(true);
+            wait.start();
+            return "armed popup=false connect=false waiting=screen";
+        }
+
+        private void startFallback() {
+            synchronized (this) {
+                if (fallbackStarted || stopped) return;
+                fallbackStarted = true;
+            }
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    while (!stopped) {
+                        try {
+                            Thread.sleep(500L);
+                        } catch (InterruptedException e) {
+                            return;
+                        }
+                        try {
+                            ui.invoke(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (stopped) return;
+                                    try {
+                                        if ((popup == null || connect == null) && lowPrioRoot != null) {
+                                            WidgetModel p = findByName(lowPrioRoot, POPUP_NAME);
+                                            if (p != null) {
+                                                WidgetModel b = findByName(p, CONNECT_NAME);
+                                                if (b != null) {
+                                                    watch(p);
+                                                    watch(b);
+                                                    if (p instanceof View) watchView((View) p);
+                                                    if (p != popup) clickedPopup = null;
+                                                    popup = p;
+                                                    connect = b;
+                                                }
+                                            }
+                                        }
+                                        check();
+                                    } catch (Throwable error) {
+                                        log("fallback error " + error);
+                                    }
+                                }
+                            });
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            }, "CarlifeAutoConfirmLowPrioFallback");
+            t.setDaemon(true);
+            t.start();
         }
 
         private void watch(WidgetModel w) {
@@ -315,6 +466,7 @@ public final class CarlifeAutoConfirmAgent {
             }
             if (low != null) {
                 watch(low);
+                lowPrioRoot = low;
             }
             if (p != null) {
                 watch(p);
@@ -389,15 +541,17 @@ public final class CarlifeAutoConfirmAgent {
                 WidgetModel p = popup;
                 WidgetModel b = connect;
                 if (p == null || b == null) return;
-                if (p == clickedPopup) return;
                 boolean pv = Boolean.TRUE.equals(call(p, "is_visible"))
                         && Boolean.TRUE.equals(call(p, "areParentsVisible"));
-                if (!pv) return;
+                if (!pv) {
+                    if (p == clickedPopup) clickedPopup = null;
+                    return;
+                }
                 if (!Boolean.TRUE.equals(call(b, "is_visible"))) return;
                 if (!Boolean.TRUE.equals(call(b, "is_enabled"))) return;
                 if (!Boolean.TRUE.equals(call(b, "areParentsVisible"))) return;
                 long now = System.currentTimeMillis();
-                if (now - lastClickAt < 1500L) return;
+                if (now - lastClickAt < 2000L) return;
                 lastClickAt = now;
                 Object controller = call(b, "getController");
                 if (controller == null) {
